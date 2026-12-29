@@ -836,8 +836,8 @@
         <h3>Admin Leaderboard</h3>
         <button class="icon-btn" style="color:#334155;background:#f1f5f9;" id="closeAdminBtn">Close</button>
       </div>
-      <div style="font-size: 12px; color: #64748b; margin-bottom: 10px;">
-        Scores are saved in this browser's local storage. Share the full ranked board with your group!
+      <div id="adminSyncStatus" style="font-size: 12px; color: #64748b; margin-bottom: 10px;">
+        Connecting to leaderboard...
       </div>
       <div class="board-list" id="boardList"></div>
       <div class="action-stack">
@@ -849,11 +849,44 @@
 
   <div class="toast" id="toast">Copied to clipboard!</div>
 
+  <!-- Firebase SDK (compat) for optional live cross-device leaderboard -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
   <script>
     (() => {
       const STORAGE_KEY = "dhiraj_birthday_scores_v1";
       const ADMIN_PIN = "1229";
       const ROUND_SECONDS = 30;
+      const COLLECTION_NAME = "dhiraj_birthday_scores";
+
+      // ============================================================
+      // PASTE YOUR FIREBASE CONFIG BELOW FOR LIVE MULTI-PHONE SCORES
+      // (Leave apiKey as "" to use local browser storage only)
+      // ============================================================
+      const FIREBASE_CONFIG = {
+        apiKey: "",
+        authDomain: "",
+        projectId: "",
+        storageBucket: "",
+        messagingSenderId: "",
+        appId: ""
+      };
+
+      let db = null;
+      const useFirebase = Boolean(
+        FIREBASE_CONFIG.apiKey &&
+        FIREBASE_CONFIG.projectId &&
+        typeof firebase !== "undefined"
+      );
+      if (useFirebase) {
+        try {
+          firebase.initializeApp(FIREBASE_CONFIG);
+          db = firebase.firestore();
+        } catch (err) {
+          console.warn("Firebase init failed, falling back to localStorage:", err);
+        }
+      }
 
       // State
       let soundOn = true;
@@ -1022,20 +1055,56 @@
         el.classList.add("active");
       }
 
-      // Storage
-      function loadScores() {
+      // Storage (Firebase Firestore when configured, else localStorage)
+      let cachedScores = [];
+
+      function sortScores(list) {
+        return list.sort((a, b) => b.score - a.score || b.candles - a.candles || a.timestamp - b.timestamp);
+      }
+
+      function loadLocalScores() {
         try {
-          return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+          return sortScores(JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"));
         } catch {
           return [];
         }
       }
 
+      async function fetchAllScores() {
+        const statusEl = document.getElementById("adminSyncStatus");
+        if (db) {
+          try {
+            const snap = await db.collection(COLLECTION_NAME).get();
+            cachedScores = sortScores(snap.docs.map(d => d.data()));
+            if (statusEl) {
+              statusEl.textContent = "Live Cloud Leaderboard (Firebase) — All players & attempts across phones.";
+            }
+            return cachedScores;
+          } catch (err) {
+            console.warn("Firestore read failed:", err);
+            if (statusEl) {
+              statusEl.textContent = "Cloud read failed — showing scores saved on this device.";
+            }
+          }
+        } else if (statusEl) {
+          statusEl.textContent = "Local Mode (this browser only). Paste your Firebase config in index.html to sync across phones.";
+        }
+        cachedScores = loadLocalScores();
+        return cachedScores;
+      }
+
       function saveScoreEntry(entry) {
-        const list = loadScores();
+        // Always save locally as backup
+        const list = loadLocalScores();
         list.push(entry);
-        list.sort((a, b) => b.score - a.score || b.candles - a.candles || a.timestamp - b.timestamp);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(sortScores(list)));
+
+        // Also push to Firebase Firestore if configured
+        if (db) {
+          db.collection(COLLECTION_NAME).add(entry).catch(err => {
+            console.warn("Firestore write failed:", err);
+          });
+        }
       }
 
       // Floating Feedback
@@ -1334,8 +1403,9 @@
         }
       }
 
-      function renderAdminBoard() {
-        const list = loadScores();
+      async function renderAdminBoard() {
+        boardList.innerHTML = `<div style="padding:20px;text-align:center;color:#64748b;">Loading scores...</div>`;
+        const list = await fetchAllScores();
         if (list.length === 0) {
           boardList.innerHTML = `<div style="padding:20px;text-align:center;color:#64748b;">No scores yet. Play a round first!</div>`;
           return;
@@ -1415,7 +1485,7 @@
       });
 
       document.getElementById("shareBoardBtn").addEventListener("click", () => {
-        const list = loadScores();
+        const list = cachedScores.length ? cachedScores : loadLocalScores();
         if (list.length === 0) {
           showToast("No scores to share yet!");
           return;
@@ -1428,12 +1498,22 @@
         shareText(msg);
       });
 
-      document.getElementById("clearBoardBtn").addEventListener("click", () => {
-        if (confirm("Clear all saved leaderboard scores?")) {
-          localStorage.removeItem(STORAGE_KEY);
-          renderAdminBoard();
-          showToast("Leaderboard cleared.");
+      document.getElementById("clearBoardBtn").addEventListener("click", async () => {
+        if (!confirm("Clear all saved leaderboard scores?")) return;
+        localStorage.removeItem(STORAGE_KEY);
+        if (db) {
+          try {
+            const snap = await db.collection(COLLECTION_NAME).get();
+            const batch = db.batch();
+            snap.docs.forEach(d => batch.delete(d.ref));
+            await batch.commit();
+          } catch (err) {
+            console.warn("Firestore clear failed:", err);
+          }
         }
+        cachedScores = [];
+        await renderAdminBoard();
+        showToast("Leaderboard cleared.");
       });
     })();
   </script>
